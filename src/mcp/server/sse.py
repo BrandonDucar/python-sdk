@@ -37,7 +37,7 @@ See SseServerTransport class documentation for more details.
 """
 
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -59,6 +59,7 @@ from mcp.server.transport_security import (
     TransportSecuritySettings,
 )
 from mcp.shared._context_streams import ContextSendStream, create_context_streams
+from mcp.shared._serialization import serialization_error_reply, serialize_message
 from mcp.shared.message import ServerMessageMetadata, SessionMessage
 
 logger = logging.getLogger(__name__)
@@ -185,12 +186,19 @@ class SseServerTransport:
 
                 async for session_message in write_stream_reader:
                     logger.debug("Sending message via SSE: %s", session_message.message)
-                    await sse_stream_writer.send(
-                        {
-                            "event": "message",
-                            "data": session_message.message.model_dump_json(by_alias=True, exclude_unset=True),
-                        }
-                    )
+                    message = session_message.message
+                    data = serialize_message(message)
+                    if data is None:
+                        reply = serialization_error_reply(message)
+                        if reply is None:
+                            continue  # A notification nobody waits on: dropped.
+                        if isinstance(message, types.JSONRPCRequest):
+                            # The client never saw this request; resolve the server's wait locally.
+                            with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                                await read_stream_writer.send(SessionMessage(reply))
+                            continue
+                        data = reply.model_dump_json(by_alias=True, exclude_unset=True)
+                    await sse_stream_writer.send({"event": "message", "data": data})
 
         try:
             async with anyio.create_task_group() as tg:

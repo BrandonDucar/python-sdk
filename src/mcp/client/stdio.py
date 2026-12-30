@@ -34,6 +34,7 @@ from mcp.os.win32.utilities import (
     get_windows_executable_command,
     terminate_windows_process_tree,
 )
+from mcp.shared._serialization import serialization_error_reply, serialize_message
 from mcp.shared.message import SessionMessage
 
 logger = logging.getLogger(__name__)
@@ -197,7 +198,18 @@ async def stdio_client(
         try:
             async with write_stream_reader:
                 async for session_message in write_stream_reader:
-                    json = session_message.message.model_dump_json(by_alias=True, exclude_unset=True)
+                    message = session_message.message
+                    json = serialize_message(message)
+                    if json is None:
+                        reply = serialization_error_reply(message)
+                        if reply is None:
+                            continue  # A notification nobody waits on: dropped.
+                        if isinstance(message, types.JSONRPCRequest):
+                            # The server never saw this request; resolve the client's wait locally.
+                            with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                                await read_stream_writer.send(SessionMessage(reply))
+                            continue
+                        json = reply.model_dump_json(by_alias=True, exclude_unset=True)
                     data = (json + "\n").encode(encoding=server.encoding, errors=errors)
                     await process.stdin.send(data)
         except (anyio.ClosedResourceError, anyio.BrokenResourceError, OSError):

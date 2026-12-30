@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from mcp.os.win32.utilities import rebind_std_handle_to_fd
 from mcp.server._malformed import check_request_id, error_reply
 from mcp.shared._context_streams import create_context_streams
+from mcp.shared._serialization import serialization_error_reply, serialize_message
 from mcp.shared.message import SessionMessage
 
 if sys.platform != "win32":  # pragma: no branch
@@ -210,7 +211,18 @@ async def stdio_server(stdin: anyio.AsyncFile[str] | None = None, stdout: anyio.
             try:
                 async with write_stream_reader:
                     async for session_message in write_stream_reader:
-                        json = session_message.message.model_dump_json(by_alias=True, exclude_unset=True)
+                        message = session_message.message
+                        json = serialize_message(message)
+                        if json is None:
+                            reply = serialization_error_reply(message)
+                            if reply is None:
+                                continue  # A notification nobody waits on: dropped.
+                            if isinstance(message, types.JSONRPCRequest):
+                                # The client never saw this request; resolve the server's wait locally.
+                                with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                                    await read_stream_writer.send(SessionMessage(reply))
+                                continue
+                            json = reply.model_dump_json(by_alias=True, exclude_unset=True)
                         await stdout.write(json + "\n")
                         await stdout.flush()
             except anyio.ClosedResourceError:  # pragma: no cover

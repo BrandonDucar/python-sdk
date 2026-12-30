@@ -46,6 +46,7 @@ from mcp.shared._httpx_utils import (
     stream_within_origin,
 )
 from mcp.shared._per_request_error import PerRequestError
+from mcp.shared._serialization import serialization_error_reply, serialize_message
 from mcp.shared.exceptions import ConnectionClosedError, MCPError, SessionNotFoundError
 from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp.shared.jsonrpc_dispatcher import cancelled_request_id_from_params
@@ -759,6 +760,18 @@ class StreamableHTTPTransport:
                         metadata=metadata,
                         read_stream_writer=read_stream_writer,
                     )
+
+                    if serialize_message(message) is None:
+                        reply = serialization_error_reply(message)
+                        if reply is None:
+                            return  # A notification nobody waits on: dropped.
+                        if isinstance(message, JSONRPCRequest):
+                            # The server never saw this request; resolve the client's wait locally.
+                            with contextlib.suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
+                                await ctx.read_stream_writer.send(SessionMessage(reply))
+                            return
+                        # A response the server is waiting for: the error reply stands in for it.
+                        ctx.session_message = SessionMessage(reply, session_message.metadata)
 
                     async def handle_request_async():
                         try:

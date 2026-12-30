@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import Mock
 from urllib.parse import urlparse
@@ -12,6 +13,7 @@ import mcp_types as types
 import pytest
 from inline_snapshot import snapshot
 from mcp_types import (
+    INTERNAL_ERROR,
     CallToolRequestParams,
     CallToolResult,
     EmptyResult,
@@ -35,7 +37,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 import mcp.client.sse
 from mcp import Client
-from mcp.client.session import ClientSession
+from mcp.client.session import ClientRequestContext, ClientSession, ElicitationFnT
 from mcp.client.sse import _extract_session_id_from_endpoint, sse_client
 from mcp.server import MCPServer, Server, ServerRequestContext
 from mcp.server.sse import SseServerTransport
@@ -593,3 +595,195 @@ async def test_sse_client_rejects_a_nonpositive_event_size_limit(limit: int) -> 
             raise NotImplementedError
 
     assert str(exc_info.value) == snapshot("max_sse_event_size must be positive or None")
+
+
+async def _handle_list_tools_with_unserializable(
+    ctx: ServerRequestContext, params: PaginatedRequestParams | None
+) -> ListToolsResult:
+    return ListToolsResult(
+        tools=[
+            Tool(name="echo", input_schema={"type": "object", "properties": {"text": {"type": "string"}}}),
+            Tool(name="bad_name", input_schema={"type": "object"}),
+            Tool(name="ask", input_schema={"type": "object", "properties": {"mode": {"type": "string"}}}),
+            Tool(name="report", input_schema={"type": "object"}),
+        ]
+    )
+
+
+async def _handle_call_tool_with_unserializable(
+    ctx: ServerRequestContext, params: CallToolRequestParams
+) -> CallToolResult:
+    if params.name == "bad_name":
+        # A lone surrogate, as produced by a non-UTF-8 filename: valid in a Python
+        # string, impossible to encode as UTF-8 JSON.
+        return CallToolResult(content=[TextContent(type="text", text="bad\udcffname")])
+    if params.name == "ask":
+        assert params.arguments is not None
+        message = "bad\udcffname" if params.arguments["mode"] == "bad" else "Pick one."
+        try:
+            result = await ctx.session.elicit_form(
+                message=message, requested_schema={"type": "object", "properties": {}}
+            )
+        except MCPError as exc:
+            return CallToolResult(content=[TextContent(type="text", text=f"contained {exc.code}")])
+        return CallToolResult(content=[TextContent(type="text", text=f"answered {result.action}")])
+    if params.name == "report":
+        token = (ctx.meta or {}).get("progress_token")
+        assert token is not None
+        await ctx.session.send_progress_notification(progress_token=token, progress=0.5, message="bad\udcffname")
+        await ctx.session.send_progress_notification(progress_token=token, progress=1.0, message="clean")
+        return CallToolResult(content=[TextContent(type="text", text="reported")])
+    assert params.name == "echo"
+    assert params.arguments is not None
+    return CallToolResult(content=[TextContent(type="text", text=f"Echo: {params.arguments['text']}")])
+
+
+@asynccontextmanager
+async def unserializable_sse_session(
+    elicitation_callback: ElicitationFnT | None = None,
+) -> AsyncGenerator[ClientSession, None]:
+    """Yield an initialized ClientSession to a server with unserializable messages, over SSE."""
+    server = Server(
+        SERVER_NAME,
+        on_list_tools=_handle_list_tools_with_unserializable,
+        on_call_tool=_handle_call_tool_with_unserializable,
+    )
+    factory = in_process_client_factory(make_app(server))
+    async with sse_client(f"{BASE_URL}/sse", httpx_client_factory=factory) as streams:
+        async with ClientSession(*streams, elicitation_callback=elicitation_callback) as session:
+            await session.initialize()
+            yield session
+
+
+@pytest.mark.anyio
+async def test_sse_unserializable_tool_result_fails_the_call_not_the_session() -> None:
+    """A tool result that cannot be serialised fails that call with an internal error; the session survives.
+
+    SDK-defined containment for issue #3707 on the SSE transport.
+    """
+    async with unserializable_sse_session() as session:
+        with pytest.raises(MCPError) as excinfo:
+            await session.call_tool("bad_name")
+        assert excinfo.value.code == INTERNAL_ERROR
+
+        result = await session.call_tool("echo", arguments={"text": "still alive"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "Echo: still alive"
+
+
+@pytest.mark.anyio
+async def test_sse_unserializable_elicitation_request_is_contained_at_the_server_writer() -> None:
+    """An elicitation request that cannot be serialised fails the server's wait with an internal error.
+
+    SDK-defined containment for issue #3707: the request never reaches the client, the
+    handler's wait resolves with the containment error, and the session survives.
+    """
+    calls: list[types.ElicitRequestParams] = []
+
+    async def elicitation_callback(
+        context: ClientRequestContext, params: types.ElicitRequestParams
+    ) -> types.ElicitResult:
+        calls.append(params)
+        return types.ElicitResult(action="accept", content={})
+
+    async with unserializable_sse_session(elicitation_callback=elicitation_callback) as session:
+        result = await session.call_tool("ask", arguments={"mode": "bad"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == f"contained {INTERNAL_ERROR}"
+        assert calls == []
+
+        # A clean elicitation still round-trips afterwards.
+        result = await session.call_tool("ask", arguments={"mode": "clean"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "answered accept"
+        assert len(calls) == 1
+
+        result = await session.call_tool("echo", arguments={"text": "still alive"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "Echo: still alive"
+
+
+@pytest.mark.anyio
+async def test_sse_unserializable_elicitation_response_is_replaced_with_an_internal_error() -> None:
+    """An elicitation response that cannot be serialised reaches the server as an internal error.
+
+    SDK-defined containment for issue #3707: the error reply stands in for the response
+    on the wire, so the server's wait resolves and the session survives.
+    """
+
+    async def elicitation_callback(
+        context: ClientRequestContext, params: types.ElicitRequestParams
+    ) -> types.ElicitResult:
+        return types.ElicitResult(action="accept", content={"name": "bad\udcffname"})
+
+    async with unserializable_sse_session(elicitation_callback=elicitation_callback) as session:
+        result = await session.call_tool("ask", arguments={"mode": "clean"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == f"contained {INTERNAL_ERROR}"
+
+        result = await session.call_tool("echo", arguments={"text": "still alive"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "Echo: still alive"
+
+
+@pytest.mark.anyio
+async def test_sse_unserializable_request_fails_the_call_not_the_session() -> None:
+    """A request that cannot be serialised fails locally with an internal error; the session survives.
+
+    SDK-defined containment for issue #3707 on the SSE client writer: the request never
+    leaves the client, and the caller's wait ends instead of hanging.
+    """
+    async with unserializable_sse_session() as session:
+        with pytest.raises(MCPError) as excinfo:
+            await session.call_tool("echo", arguments={"text": "bad\udcffname"})
+        assert excinfo.value.code == INTERNAL_ERROR
+
+        result = await session.call_tool("echo", arguments={"text": "still alive"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "Echo: still alive"
+
+
+@pytest.mark.anyio
+async def test_sse_unserializable_progress_notification_is_dropped() -> None:
+    """A progress notification that cannot be serialised is dropped; later progress still arrives.
+
+    SDK-defined containment for issue #3707: nobody waits on a notification, so the
+    writer drops it and carries on with the next message.
+    """
+    messages: list[str | None] = []
+
+    async def collect(progress: float, total: float | None, message: str | None) -> None:
+        messages.append(message)
+
+    async with unserializable_sse_session() as session:
+        result = await session.call_tool("report", progress_callback=collect)
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "reported"
+        assert messages == ["clean"]
+
+
+@pytest.mark.anyio
+async def test_sse_unserializable_client_notification_is_dropped() -> None:
+    """A client notification that cannot be serialised is dropped; the session survives.
+
+    SDK-defined containment for issue #3707 on the SSE client writer.
+    """
+    async with unserializable_sse_session() as session:
+        await session.send_notification(
+            types.ProgressNotification(
+                params=types.ProgressNotificationParams(progress_token="bad\udcfftoken", progress=0.5)
+            )
+        )
+
+        result = await session.call_tool("echo", arguments={"text": "still alive"})
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert content.text == "Echo: still alive"

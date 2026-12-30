@@ -23,6 +23,7 @@ from mcp.shared._httpx_utils import (
     sse_within_origin,
 )
 from mcp.shared._per_request_error import PerRequestError
+from mcp.shared._serialization import serialization_error_reply, serialize_message
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
 
@@ -170,6 +171,16 @@ async def sse_client(
                             logger.debug("Sending client message: %s", session_message.message)
                             message = session_message.message
                             body = message.model_dump(by_alias=True, mode="json", exclude_unset=True)
+                            if serialize_message(message) is None:
+                                reply = serialization_error_reply(message)
+                                if reply is None:
+                                    return  # A notification nobody waits on: dropped.
+                                if isinstance(message, types.JSONRPCRequest):
+                                    # The server never saw this request; resolve the client's wait locally.
+                                    with suppress(anyio.BrokenResourceError, anyio.ClosedResourceError):
+                                        await read_stream_writer.send(SessionMessage(reply))
+                                    return
+                                body = reply.model_dump(by_alias=True, mode="json", exclude_unset=True)
                             extensions = {
                                 SERVER_URL_EXTENSION: str(url),
                                 MESSAGE_KIND_EXTENSION: message_kind(message),

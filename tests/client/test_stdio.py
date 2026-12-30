@@ -33,9 +33,13 @@ from anyio.streams.memory import MemoryObjectReceiveStream
 from inline_snapshot import snapshot
 from mcp_types import (
     CONNECTION_CLOSED,
+    INTERNAL_ERROR,
     INVALID_PARAMS,
     PARSE_ERROR,
+    ErrorData,
+    JSONRPCError,
     JSONRPCMessage,
+    JSONRPCNotification,
     JSONRPCRequest,
     JSONRPCResponse,
     TextContent,
@@ -1620,3 +1624,83 @@ async def test_a_graceful_exit_with_a_surviving_child_leaks_no_pipe_fds(  # prag
         # Subset, not equality: other machinery may close fds, but never open new
         # ones; a leaked pipe fd would show up as an extra entry.
         assert set(os.listdir("/proc/self/fd")) <= baseline
+
+
+@pytest.mark.anyio
+async def test_an_unserializable_response_is_replaced_by_an_internal_error_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A response that cannot be serialised is answered with an internal error in its place.
+
+    SDK-defined containment for issue #3707: the failure is reported on the wire under
+    the response's id instead of killing the writer, and later messages still flow.
+    """
+    bad = JSONRPCResponse(jsonrpc="2.0", id=1, result={"name": "bad\udcffname"})
+    ping = JSONRPCRequest(jsonrpc="2.0", id=2, method="ping")
+    reply = JSONRPCError(
+        jsonrpc="2.0",
+        id=1,
+        error=ErrorData(code=INTERNAL_ERROR, message="Outbound message could not be serialized"),
+    )
+    process = FakeProcess(on_stdin_close=lambda: process.exit(0))
+
+    install_fake_process(monkeypatch, process)
+
+    with anyio.fail_after(5):
+        async with stdio_client(FAKE_PARAMS) as (_, write_stream):
+            await write_stream.send(SessionMessage(bad))
+            await write_stream.send(SessionMessage(ping))
+            await anyio.wait_all_tasks_blocked()
+            assert process.written == [_line(reply), _line(ping)]
+
+
+@pytest.mark.anyio
+async def test_an_unserializable_request_is_resolved_locally_and_never_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request that cannot be serialised fails on the local read stream under its own id.
+
+    SDK-defined containment for issue #3707: nothing reaches the process for the request,
+    the sender's wait ends with an internal error, and later messages still flow.
+    """
+    bad = JSONRPCRequest(jsonrpc="2.0", id=3, method="ping", params={"name": "bad\udcffname"})
+    ping = JSONRPCRequest(jsonrpc="2.0", id=4, method="ping")
+    reply = JSONRPCError(
+        jsonrpc="2.0",
+        id=3,
+        error=ErrorData(code=INTERNAL_ERROR, message="Outbound message could not be serialized"),
+    )
+    process = FakeProcess(on_stdin_close=lambda: process.exit(0))
+
+    install_fake_process(monkeypatch, process)
+
+    with anyio.fail_after(5):
+        async with stdio_client(FAKE_PARAMS) as (read_stream, write_stream):
+            await write_stream.send(SessionMessage(bad))
+            assert await _next_message(read_stream) == reply
+            await write_stream.send(SessionMessage(ping))
+            await anyio.wait_all_tasks_blocked()
+            assert process.written == [_line(ping)]
+
+
+@pytest.mark.anyio
+async def test_an_unserializable_notification_is_dropped_and_later_messages_still_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A notification that cannot be serialised is dropped; the writer keeps working.
+
+    SDK-defined containment for issue #3707: nobody waits on a notification, so there
+    is nothing to answer — the next message goes out as if it never existed.
+    """
+    bad = JSONRPCNotification(jsonrpc="2.0", method="notifications/progress", params={"name": "bad\udcffname"})
+    ping = JSONRPCRequest(jsonrpc="2.0", id=5, method="ping")
+    process = FakeProcess(on_stdin_close=lambda: process.exit(0))
+
+    install_fake_process(monkeypatch, process)
+
+    with anyio.fail_after(5):
+        async with stdio_client(FAKE_PARAMS) as (_, write_stream):
+            await write_stream.send(SessionMessage(bad))
+            await write_stream.send(SessionMessage(ping))
+            await anyio.wait_all_tasks_blocked()
+            assert process.written == [_line(ping)]

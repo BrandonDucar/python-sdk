@@ -15,6 +15,7 @@ from inline_snapshot import snapshot
 from mcp_types import (
     CLIENT_CAPABILITIES_META_KEY,
     CLIENT_INFO_META_KEY,
+    INTERNAL_ERROR,
     INVALID_REQUEST,
     PARSE_ERROR,
     PROTOCOL_VERSION_META_KEY,
@@ -814,3 +815,116 @@ def test_mcpserver_run_stdio_serves_a_modern_connection(monkeypatch: pytest.Monk
     # resultType is modern-only: proves the request was served at the discovered version.
     assert responses[1].result["tools"] == []
     assert responses[1].result["resultType"] == "complete"
+
+
+@pytest.mark.anyio
+async def test_stdio_server_answers_an_unserializable_response_with_an_internal_error() -> None:
+    """A response that cannot be serialised is answered with an internal error in its place.
+
+    SDK-defined containment for issue #3707, scripted over raw streams because the
+    failure lives in the transport's writer. Later messages still reach stdout.
+    """
+    stdin = io.StringIO()
+    stdout = io.StringIO()
+
+    bad = JSONRPCResponse(jsonrpc="2.0", id=1, result={"name": "bad\udcffname"})
+    good = JSONRPCResponse(jsonrpc="2.0", id=2, result={})
+    reply = JSONRPCError(
+        jsonrpc="2.0",
+        id=1,
+        error=ErrorData(code=INTERNAL_ERROR, message="Outbound message could not be serialized"),
+    )
+
+    with anyio.fail_after(5):
+        async with stdio_server(stdin=anyio.AsyncFile(stdin), stdout=anyio.AsyncFile(stdout)) as (
+            read_stream,
+            write_stream,
+        ):
+            read_stream.close()
+            await write_stream.send(SessionMessage(bad))
+            await write_stream.send(SessionMessage(good))
+            await write_stream.aclose()
+
+    stdout.seek(0)
+    lines = stdout.readlines()
+    assert [jsonrpc_message_adapter.validate_json(line.strip()) for line in lines] == [reply, good]
+
+
+@pytest.mark.anyio
+async def test_stdio_server_resolves_an_unserializable_request_on_the_read_stream() -> None:
+    """A request that cannot be serialised is answered on the read stream under its own id.
+
+    SDK-defined containment for issue #3707: nothing reaches stdout for the request,
+    the session's wait ends with an internal error, and the writer keeps working.
+    Two pings are pre-loaded so the stdin reader stays mid-stream while the writer
+    resolves the request — an instant EOF would close the read stream first.
+    """
+    stdin = io.StringIO()
+    stdout = io.StringIO()
+
+    for ping_id in (100, 101):
+        ping = JSONRPCRequest(jsonrpc="2.0", id=ping_id, method="ping")
+        stdin.write(ping.model_dump_json(by_alias=True, exclude_none=True) + "\n")
+    stdin.seek(0)
+
+    bad = JSONRPCRequest(jsonrpc="2.0", id=7, method="ping", params={"name": "bad\udcffname"})
+    good = JSONRPCResponse(jsonrpc="2.0", id=2, result={})
+    reply = JSONRPCError(
+        jsonrpc="2.0",
+        id=7,
+        error=ErrorData(code=INTERNAL_ERROR, message="Outbound message could not be serialized"),
+    )
+
+    with anyio.fail_after(5):
+        async with stdio_server(stdin=anyio.AsyncFile(stdin), stdout=anyio.AsyncFile(stdout)) as (
+            read_stream,
+            write_stream,
+        ):
+            await write_stream.send(SessionMessage(bad))
+            received: dict[int, JSONRPCMessage] = {}
+            async with read_stream:
+                for _ in range(3):
+                    item = await read_stream.receive()
+                    assert isinstance(item, SessionMessage)
+                    assert isinstance(item.message, JSONRPCRequest | JSONRPCError)
+                    assert isinstance(item.message.id, int)
+                    received[item.message.id] = item.message
+            assert received == {
+                100: JSONRPCRequest(jsonrpc="2.0", id=100, method="ping"),
+                101: JSONRPCRequest(jsonrpc="2.0", id=101, method="ping"),
+                7: reply,
+            }
+            await write_stream.send(SessionMessage(good))
+            await write_stream.aclose()
+
+    stdout.seek(0)
+    lines = stdout.readlines()
+    assert [jsonrpc_message_adapter.validate_json(line.strip()) for line in lines] == [good]
+
+
+@pytest.mark.anyio
+async def test_stdio_server_drops_an_unserializable_notification_and_keeps_writing() -> None:
+    """A notification that cannot be serialised is dropped; the writer keeps working.
+
+    SDK-defined containment for issue #3707: nobody waits on a notification, so there
+    is nothing to answer — the next message goes out as if it never existed.
+    """
+    stdin = io.StringIO()
+    stdout = io.StringIO()
+
+    bad = JSONRPCNotification(jsonrpc="2.0", method="notifications/progress", params={"name": "bad\udcffname"})
+    good = JSONRPCResponse(jsonrpc="2.0", id=2, result={})
+
+    with anyio.fail_after(5):
+        async with stdio_server(stdin=anyio.AsyncFile(stdin), stdout=anyio.AsyncFile(stdout)) as (
+            read_stream,
+            write_stream,
+        ):
+            read_stream.close()
+            await write_stream.send(SessionMessage(bad))
+            await write_stream.send(SessionMessage(good))
+            await write_stream.aclose()
+
+    stdout.seek(0)
+    lines = stdout.readlines()
+    assert [jsonrpc_message_adapter.validate_json(line.strip()) for line in lines] == [good]

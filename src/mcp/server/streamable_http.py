@@ -11,7 +11,7 @@ import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from http import HTTPStatus
@@ -43,6 +43,7 @@ from starlette.types import Receive, Scope, Send
 from mcp.server._malformed import check_request_id, recover_request_id
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from mcp.shared._context_streams import ContextReceiveStream, ContextSendStream, create_context_streams
+from mcp.shared._serialization import serialization_error_reply, serialize_message
 from mcp.shared._stream_protocols import ReadStream, WriteStream
 from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from mcp.shared.message import CloseSSEStreamCallback, ServerMessageMetadata, SessionMessage
@@ -369,7 +370,8 @@ class StreamableHTTPServerTransport:
                 if priming_event is not None:
                     await sse_stream_writer.send(priming_event)
                 async for event_message in request_stream_reader:
-                    await sse_stream_writer.send(self._create_event_data(event_message))
+                    if (event_data := await self._create_event_data(event_message)) is not None:
+                        await sse_stream_writer.send(event_data)
                     if isinstance(event_message.message, JSONRPCResponse | JSONRPCError):
                         break
         except anyio.ClosedResourceError:  # pragma: lax no cover
@@ -425,8 +427,14 @@ class StreamableHTTPServerTransport:
         if self.mcp_session_id:
             response_headers[MCP_SESSION_ID_HEADER] = self.mcp_session_id
 
+        data = serialize_message(response_message) if response_message else None
+        if response_message is not None and data is None:
+            reply = serialization_error_reply(response_message)
+            assert reply is not None  # Only notifications lack a reply, and none reach here.
+            data = reply.model_dump_json(by_alias=True, exclude_unset=True)
+
         return Response(
-            response_message.model_dump_json(by_alias=True, exclude_unset=True) if response_message else None,
+            data,
             status_code=status_code,
             headers=response_headers,
         )
@@ -435,11 +443,24 @@ class StreamableHTTPServerTransport:
         """Extract the session ID from request headers."""
         return request.headers.get(MCP_SESSION_ID_HEADER)
 
-    def _create_event_data(self, event_message: EventMessage) -> SSEEvent:
-        """Create event data dictionary from an EventMessage."""
-        event_data = {
+    async def _create_event_data(self, event_message: EventMessage) -> SSEEvent | None:
+        """Create event data dictionary from an EventMessage, or None to send nothing."""
+        data = serialize_message(event_message.message)
+        if data is None:
+            reply = serialization_error_reply(event_message.message)
+            if reply is None:
+                return None  # A notification nobody waits on: dropped.
+            if isinstance(event_message.message, JSONRPCRequest):
+                # The client never saw this request; resolve the server's wait locally.
+                assert self._read_stream_writer is not None  # a writer implies connect() ran
+                with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    await self._read_stream_writer.send(SessionMessage(reply))
+                return None
+            data = reply.model_dump_json(by_alias=True, exclude_unset=True)
+
+        event_data: dict[str, Any] = {
             "event": "message",
-            "data": event_message.message.model_dump_json(by_alias=True, exclude_unset=True),
+            "data": data,
         }
 
         # If an event ID was provided, include it
@@ -815,8 +836,9 @@ class StreamableHTTPServerTransport:
                         # We should NOT receive JSONRPCResponse
 
                         # Send the message via SSE
-                        event_data = self._create_event_data(event_message)
-                        await sse_stream_writer.send(event_data)
+                        event_data = await self._create_event_data(event_message)
+                        if event_data is not None:
+                            await sse_stream_writer.send(event_data)
             except anyio.ClosedResourceError:
                 # Session teardown can close the stream while the writer is between dequeues.
                 pass
@@ -979,8 +1001,9 @@ class StreamableHTTPServerTransport:
                     async with sse_stream_writer:
                         # Define an async callback for sending events
                         async def send_event(event_message: EventMessage) -> None:
-                            event_data = self._create_event_data(event_message)
-                            await sse_stream_writer.send(event_data)
+                            event_data = await self._create_event_data(event_message)
+                            if event_data is not None:
+                                await sse_stream_writer.send(event_data)
 
                         # Replay past events and get the stream ID
                         stream_id = await event_store.replay_events_after(last_event_id, send_event)
@@ -1007,9 +1030,10 @@ class StreamableHTTPServerTransport:
                                 # Forward messages to SSE
                                 async with msg_reader:
                                     async for event_message in msg_reader:
-                                        event_data = self._create_event_data(event_message)
+                                        event_data = await self._create_event_data(event_message)
 
-                                        await sse_stream_writer.send(event_data)
+                                        if event_data is not None:
+                                            await sse_stream_writer.send(event_data)
                             finally:
                                 self._sse_stream_writers.pop(stream_id, None)
                                 await self._clean_up_memory_streams(stream_id)
